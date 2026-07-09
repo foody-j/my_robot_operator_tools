@@ -204,6 +204,29 @@ COMMANDS = [
         "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/planar_layer_motion.py',
     },
     {
+        "label": "STL 궤적(테스트)",
+        "description": "별 도형 슬라이스 후 1층 외곽선만 로봇으로 궤적 실행 (익스트루더 X). 처음 확인용.",
+        "title": "STL 궤적 테스트 (별/1층 외곽선)",
+        "command": (
+            f'cd "{HOME}/robot_mini_slicer" && python3 slice_cli.py --shape star --fit 45 '
+            f'-o output/star_fit45.json && cd "{HOME}/cubemars_ros2_control" && '
+            f'python3 scripts/toolpath_layer_motion.py '
+            f'--toolpath "{HOME}/robot_mini_slicer/output/star_fit45.json" '
+            f'--max-layers 1 --perimeter-only'
+        ),
+    },
+    {
+        "label": "STL 궤적(전체)",
+        "description": "별 도형 슬라이스 후 전체 층(외곽선+인필) 로봇으로 궤적 실행 (익스트루더 X).",
+        "title": "STL 궤적 전체 (별/전층 인필포함)",
+        "command": (
+            f'cd "{HOME}/robot_mini_slicer" && python3 slice_cli.py --shape star --fit 45 '
+            f'-o output/star_fit45.json && cd "{HOME}/cubemars_ros2_control" && '
+            f'python3 scripts/toolpath_layer_motion.py '
+            f'--toolpath "{HOME}/robot_mini_slicer/output/star_fit45.json"'
+        ),
+    },
+    {
         "label": "Joint Jog",
         "description": "개별 Joint를 목표 위치로 수동 이동.",
         "title": "Joint Jog",
@@ -342,7 +365,7 @@ WORKFLOW = [
     },
     {"section": "2. Planning", "items": ["MoveIt Launch"]},
     {"section": "3. Teaching", "items": ["Bed Free ON", "Bed Free OFF", "Teach Bed", "Teach Bed 4-Point", "Teach Bed (Joints)"]},
-    {"section": "4. 실행", "items": ["Run Stacking"]},
+    {"section": "4. 실행", "items": ["Run Stacking", "STL 궤적(테스트)", "STL 궤적(전체)"]},
     {"section": "5. Jog", "items": ["Joint Jog", "Confirm J2+J4 Stopper", "J2+J4 Free", "Set J2+J4 Origin"]},
     {"section": "6. Logging", "items": ["Extruder GUI", "Logging GUI", "CAN Logging Status"]},
 ]
@@ -1532,14 +1555,15 @@ class LauncherGui:
         if item["label"] not in rl:
             if not run_sourced_probe(SERVICE_CHECKS["Robot Launch"]) and item["label"] not in {"Logging GUI", "Extruder GUI"}:
                 self.status_var.set("Robot Launch를 먼저 실행하세요"); return
-        if item["label"] == "Run Stacking":
+        motion_labels = {"Run Stacking", "STL 궤적(테스트)", "STL 궤적(전체)"}
+        if item["label"] in motion_labels:
             if home_zero_active():
-                self.status_var.set("Home Zero 실행 중 — 완료 후 Run Stacking 가능")
+                self.status_var.set(f"Home Zero 실행 중 — 완료 후 {item['label']} 가능")
                 messagebox.showwarning("Home Zero 실행 중",
-                                       "Home Zero trajectory가 아직 실행 중입니다.\n완료 후 Run Stacking을 다시 누르세요.")
+                                       f"Home Zero trajectory가 아직 실행 중입니다.\n완료 후 {item['label']}을 다시 누르세요.")
                 return
             if not run_sourced_probe(SERVICE_CHECKS["MoveIt Launch"]):
-                self.status_var.set("Stacking 전에 MoveIt Launch를 실행하세요"); return
+                self.status_var.set(f"{item['label']} 전에 MoveIt Launch를 실행하세요"); return
         command_str = item["command"]
         if item["label"] in rl:
             log_val = "true" if self.can_logging_var.get() else "false"
