@@ -1,0 +1,8 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+# ROS2 colcon 산출물 (워크스페이스 빌드 결과)
+build/
+install/
+log/

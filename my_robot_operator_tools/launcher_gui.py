@@ -1,0 +1,1588 @@
+import argparse
+import os
+import signal
+import math
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+import yaml
+
+import rclpy
+from rclpy.action import ActionClient
+from action_msgs.srv import CancelGoal
+from builtin_interfaces.msg import Duration as RosDuration
+from control_msgs.action import FollowJointTrajectory
+from control_msgs.msg import JointTolerance
+from geometry_msgs.msg import PoseStamped
+from moveit_msgs.msg import RobotState
+from moveit_msgs.srv import GetPositionFK, GetPositionIK
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Int32MultiArray, String
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+
+HOME = os.path.expanduser("~")
+HOME_ZERO_LOCK = "/tmp/robot_home_zero_active"
+EXTRUDER_COMMAND_TOPIC = "/extruder/command"
+EXTRUDER_STATUS_TOPIC = "/extruder/status"
+EXTRUDER_MOTORS = ("A", "B", "C")
+BED_CONFIG_PATH = os.path.join(HOME, "cubemars_ros2_control", "config", "bed_config.yaml")
+
+# ── Dark industrial theme ──
+BG_DARK = "#0b0f0e"
+BG_PANEL = "#111816"
+BG_CARD = "#16211e"
+BORDER = "#263a34"
+TEXT = "#e5f5ef"
+TEXT_DIM = "#8aa39a"
+MINT = "#8ff0bd"
+GREEN = "#34d399"
+RED = "#ef4444"
+AMBER = "#f59e0b"
+
+BTN_BG = "#152420"
+BTN_HOVER = "#1e3a30"
+STOP_BG = "#2a1212"
+STOP_HOVER = "#3f1a1a"
+
+SETUP_LINES = [
+    "source /opt/ros/humble/setup.bash",
+    f'if [ -f "{HOME}/ros2_ws/install/setup.bash" ]; then source "{HOME}/ros2_ws/install/setup.bash"; fi',
+    f'if [ -f "{HOME}/cubemars_ros2_control/install/setup.bash" ]; then source "{HOME}/cubemars_ros2_control/install/setup.bash"; fi',
+]
+
+JOINT_NAMES = [
+    "link1_1_joint",
+    "link2_1_joint",
+    "link3_1_joint",
+    "link4_1_joint",
+    "link5_1_joint",
+    "link6_1_joint",
+]
+
+JOINT_LIMITS_DEG = [
+    (-315.0, 315.0),
+    ( -90.0,  90.0),
+    ( -20.0, 270.0),
+    ( -90.0,  90.0),
+    ( -20.0, 310.0),
+    ( -95.0,  95.0),
+]
+
+SAFE_POSES_DEG = {
+    "Home":  [ 0.0,   0.0,  0.0, 0.0,  0.0, 0.0],
+    "Ready": [ 0.0, -45.0, 90.0, 0.0, 45.0, 0.0],
+    "Work":  [11.5, -28.6, 68.8, 0.0, 28.6, 0.0],
+}
+
+COMMANDS = [
+    {
+        "label": "Park Robot",
+        "description": "safe_poses.yaml의 park_pose로 이동 — 재시작/종료 전 실행.",
+        "title": "Park Robot",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/park_robot.py',
+    },
+    {
+        "label": "Home Zero",
+        "description": "확인 후 모든 Joint를 [0,0,0,0,0,0]으로 천천히 이동.",
+        "title": "Home Zero",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/move_home_zero.py --duration 60 --max-speed-deg-s 1.0 --segment-deg 2.0',
+    },
+    {
+        "label": "Confirm J2+J4 Stopper",
+        "description": "Robot Launch 중 J2/J4 스토퍼 위치 확인 → +95도 자동 이동 후 set_origin.",
+        "title": "Confirm J2+J4 Stopper",
+        "command": 'ros2 topic pub --once /j2j4_origin/confirm_stopper std_msgs/msg/Empty "{}"',
+    },
+    {
+        "label": "J2+J4 Free",
+        "description": "J2/J4 전류 OFF → 손으로 스토퍼까지 이동 가능.",
+        "title": "J2+J4 Free",
+        "command": 'ros2 topic pub --once /j2j4_origin/free std_msgs/msg/Bool "{data: true}"',
+    },
+    {
+        "label": "Set J2+J4 Origin",
+        "description": "현재 위치(스토퍼)에서 +95도 이동 후 write_set_origin.",
+        "title": "Set J2+J4 Origin",
+        "command": 'ros2 topic pub --once /manual_origin/set_origin_joints std_msgs/msg/Int32MultiArray "{data: [2, 4]}"',
+    },
+    {
+        "label": "Robot Launch",
+        "description": "로봇 Bringup 시작. J2/J4는 스토퍼 원점, Hall Homing은 J2/J4 스킵.",
+        "title": "Robot Launch",
+        "command": "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    },
+    {
+        "label": "Robot Launch 100Hz",
+        "description": "Homing 없음. CubeMars CAN 명령 속도: 100Hz.",
+        "title": "Robot Launch 100Hz",
+        "command": (
+            "ros2 launch my_robot_ros2_control my_robot.launch.py "
+            "use_hall_homing:=false trajectory_command_rate_hz:=100.0"
+        ),
+    },
+    {
+        "label": "Robot Launch 50Hz",
+        "description": "Homing 없음. CubeMars CAN 명령 속도: 50Hz.",
+        "title": "Robot Launch 50Hz",
+        "command": (
+            "ros2 launch my_robot_ros2_control my_robot.launch.py "
+            "use_hall_homing:=false trajectory_command_rate_hz:=50.0"
+        ),
+    },
+    {
+        "label": "Robot Launch 20Hz",
+        "description": "Homing 없음. CubeMars CAN 명령 속도: 20Hz.",
+        "title": "Robot Launch 20Hz",
+        "command": (
+            "ros2 launch my_robot_ros2_control my_robot.launch.py "
+            "use_hall_homing:=false trajectory_command_rate_hz:=20.0"
+        ),
+    },
+    {
+        "label": "MoveIt Launch",
+        "description": "Homing 완료 후 MoveIt 시작.",
+        "title": "MoveIt Launch",
+        "command": "ros2 launch my_robot_ros2_control moveit.launch.py",
+    },
+    {
+        "label": "Joint States",
+        "description": "현재 Joint 위치 모니터링.",
+        "title": "Joint States",
+        "command": "ros2 topic echo /joint_states",
+    },
+    {
+        "label": "Teaching ON",
+        "description": "Teaching 모드 ON + CSV 로깅 시작.",
+        "title": "Teaching Mode ON",
+        "command": 'ros2 topic pub /teaching_mode std_msgs/msg/Bool "{data: true}" --once',
+    },
+    {
+        "label": "Teaching OFF",
+        "description": "Teaching 모드 OFF + CSV 로깅 종료.",
+        "title": "Teaching Mode OFF",
+        "command": 'ros2 topic pub /teaching_mode std_msgs/msg/Bool "{data: false}" --once',
+    },
+    {
+        "label": "Bed Free ON",
+        "description": "4점 베드 손교시용. 6축 duty 0% free-drive ON.",
+        "title": "Bed Free ON",
+        "command": 'ros2 topic pub --once /bed_teach/free_drive std_msgs/msg/Bool "{data: true}"',
+    },
+    {
+        "label": "Bed Free OFF",
+        "description": "4점 베드 손교시 종료. 현재 자세로 명령 동기화.",
+        "title": "Bed Free OFF",
+        "command": 'ros2 topic pub --once /bed_teach/free_drive std_msgs/msg/Bool "{data: false}"',
+    },
+    {
+        "label": "Teach Bed",
+        "description": "현재 TCP 위치를 Bed 원점으로 저장.",
+        "title": "Teach Bed",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/teach_bed.py',
+    },
+    {
+        "label": "Teach Bed 4-Point",
+        "description": "베드 4개 홈에서 TCP 좌표를 저장하고 베드 평면/축을 보정.",
+        "title": "Teach Bed 4-Point",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/teach_bed_four_points.py',
+    },
+    {
+        "label": "Teach Bed (Joints)",
+        "description": "bed_config.yaml의 조인트 각도로 이동 후 TCP 위치 자동 저장.",
+        "title": "Teach Bed (Joints)",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/teach_bed_by_joints.py',
+    },
+    {
+        "label": "Run Stacking",
+        "description": "평면 레이어 모션 스크립트 실행.",
+        "title": "Run Stacking",
+        "command": f'cd "{HOME}/cubemars_ros2_control" && python3 scripts/planar_layer_motion.py',
+    },
+    {
+        "label": "Joint Jog",
+        "description": "개별 Joint를 목표 위치로 수동 이동.",
+        "title": "Joint Jog",
+        "command": "__jog__",
+    },
+    {
+        "label": "Logging GUI",
+        "description": "CAN CSV 로깅 ON/OFF 패널 열기.",
+        "title": "Logging GUI",
+        "command": "ros2 run my_robot_operator_tools logging_gui",
+    },
+    {
+        "label": "Extruder GUI",
+        "description": "Arduino Extruder A/B/C 제어 패널 열기.",
+        "title": "Extruder GUI",
+        "command": "ros2 run my_robot_operator_tools extruder_gui",
+    },
+    {
+        "label": "CAN Logging Status",
+        "description": "현재 CAN CSV 로깅 상태 조회.",
+        "title": "CAN Logging Status",
+        "command": "ros2 run my_robot_operator_tools logging_cli status",
+    },
+]
+
+SERVICE_CHECKS = {
+    "Robot Launch": "ros2 node list | grep -q '^/controller_manager$'",
+    "MoveIt Launch": "ros2 node list | grep -q '^/move_group$'",
+    "Logging GUI": "ros2 node list | grep -q '^/logging_gui$'",
+    "Extruder GUI": "ros2 node list | grep -q '^/extruder_gui$'",
+    "Extruder Node": "ros2 node list | grep -q '^/extruder_serial_node$'",
+}
+
+TERMINAL_COMMANDS = {"Robot Launch", "MoveIt Launch", "Logging GUI", "Extruder GUI", "Joint States"}
+
+STOP_PATTERNS = {
+    "Robot Launch": "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    "Robot Launch 100Hz": "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    "Robot Launch 50Hz": "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    "Robot Launch 20Hz": "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    "MoveIt Launch": "ros2 launch my_robot_ros2_control moveit.launch.py",
+    "Joint States": "ros2 topic echo /joint_states",
+    "Logging GUI": "ros2 run my_robot_operator_tools logging_gui",
+    "Extruder GUI": "ros2 run my_robot_operator_tools extruder_gui",
+}
+
+STOPPABLE_LABELS = {"Robot Launch", "MoveIt Launch", "Joint States", "Logging GUI", "Extruder GUI"}
+
+RESET_PROCESS_PATTERNS = [
+    "ros2 launch my_robot_ros2_control my_robot.launch.py",
+    "ros2 launch my_robot_ros2_control moveit.launch.py",
+    "ros2 topic echo /joint_states",
+    "ros2 run my_robot_operator_tools logging_gui",
+    "ros2 run my_robot_operator_tools extruder_gui",
+    "python3 scripts/planar_layer_motion.py",
+    "python3 scripts/joint_tracking_probe.py",
+    "python3 scripts/quick_joint_shape_print.py",
+    "my_robot_hall_bridge/hall_bridge_node",
+    "my_robot_ros2_control/extruder_serial_node",
+    "controller_manager/ros2_control_node",
+    "robot_state_publisher/robot_state_publisher",
+    "moveit_ros_move_group/move_group",
+    "rviz2/rviz2",
+]
+
+LAUNCHER_PROCESS_PATTERNS = [
+    "ros2 run my_robot_operator_tools launcher_gui",
+    "my_robot_operator_tools/launcher_gui",
+    "start_robot_launcher.sh",
+]
+
+
+def process_running(pattern, timeout_sec=1.0):
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", pattern],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
+
+
+def pids_for_pattern(pattern, timeout_sec=1.0):
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", pattern],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return []
+    if result.returncode != 0:
+        return []
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    pids = []
+    for line in result.stdout.splitlines():
+        try:
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid not in {self_pid, parent_pid}:
+            pids.append(pid)
+    return pids
+
+
+def terminate_pids(pids, sig=signal.SIGINT):
+    for pid in sorted(set(pids)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+
+
+def home_zero_active(max_age_sec=900.0):
+    try:
+        age = time.time() - os.path.getmtime(HOME_ZERO_LOCK)
+    except FileNotFoundError:
+        return False
+    return age < max_age_sec
+
+
+WORKFLOW = [
+    {
+        "section": "1. Bringup",
+        "items": [
+            "Park Robot", "Home Zero",
+            "Robot Launch", "Robot Launch 100Hz",
+            "Robot Launch 50Hz", "Robot Launch 20Hz",
+            "Joint States",
+        ],
+    },
+    {"section": "2. Planning", "items": ["MoveIt Launch"]},
+    {"section": "3. Teaching", "items": ["Bed Free ON", "Bed Free OFF", "Teach Bed", "Teach Bed 4-Point", "Teach Bed (Joints)"]},
+    {"section": "4. 실행", "items": ["Run Stacking"]},
+    {"section": "5. Jog", "items": ["Joint Jog", "Confirm J2+J4 Stopper", "J2+J4 Free", "Set J2+J4 Origin"]},
+    {"section": "6. Logging", "items": ["Extruder GUI", "Logging GUI", "CAN Logging Status"]},
+]
+
+COMMAND_BY_LABEL = {item["label"]: item for item in COMMANDS}
+JOINT_NAME_TO_IDX = {name: i for i, name in enumerate(JOINT_NAMES)}
+PLANNING_GROUP = "arm"
+BASE_LINK = "base_link"
+TCP_LINK = "tcp"
+
+
+def ros_duration(seconds):
+    seconds = max(0.0, float(seconds))
+    return RosDuration(sec=int(seconds), nanosec=int((seconds - int(seconds)) * 1e9))
+
+
+def _unit_vec(values, fallback):
+    try:
+        vec = [float(values[0]), float(values[1]), float(values[2])]
+    except (TypeError, ValueError, IndexError):
+        return list(fallback)
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm < 1e-9:
+        return list(fallback)
+    return [v / norm for v in vec]
+
+
+def _dot3(a, b):
+    return float(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+
+
+def build_shell_script(command):
+    lines = [
+        f'cd "{HOME}"', *SETUP_LINES, "",
+        f"echo '[launcher] {command}'", command, "",
+        "status=$?", "echo",
+        "echo \"[launcher] command exited with status ${status}\"",
+        "echo '[launcher] press Ctrl-D or close this terminal when done'",
+        "exec bash",
+    ]
+    return "\n".join(lines)
+
+
+def terminal_command(title, command):
+    script = build_shell_script(command)
+    terminal_override = os.environ.get("ROBOT_LAUNCHER_TERMINAL", "").strip()
+    if terminal_override:
+        return [terminal_override, "-e", "bash", "-lc", script]
+    if shutil.which("gnome-terminal"):
+        return ["gnome-terminal", "--title", title, "--", "bash", "-lc", script]
+    if shutil.which("konsole"):
+        return ["konsole", "--new-tab", "-p", f"tabtitle={title}", "-e", "bash", "-lc", script]
+    if shutil.which("xfce4-terminal"):
+        return ["xfce4-terminal", "--title", title, "--command", f"bash -lc {shlex.quote(script)}"]
+    if shutil.which("xterm"):
+        return ["xterm", "-T", title, "-e", "bash", "-lc", script]
+    if shutil.which("x-terminal-emulator"):
+        return ["x-terminal-emulator", "-e", "bash", "-lc", script]
+    return None
+
+
+def run_sourced_probe(command, timeout_sec=1.0):
+    script = " && ".join([*SETUP_LINES, command])
+    try:
+        result = subprocess.run(
+            ["bash", "-lc", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
+
+
+# ── Styled tk.Button factory ──
+
+def _btn(parent, text, command, width=None,
+         bg=BTN_BG, fg=TEXT, hover_bg=BTN_HOVER, hover_fg=MINT,
+         font=("Sans", 10), dis_fg="#3d544c", **kw):
+    btn = tk.Button(
+        parent, text=text, command=command, bg=bg, fg=fg,
+        activebackground=hover_bg, activeforeground=hover_fg,
+        font=font, bd=0, relief="flat", cursor="hand2",
+        highlightthickness=1, highlightbackground=BORDER,
+        disabledforeground=dis_fg, padx=10, pady=5, **kw,
+    )
+    if width:
+        btn.configure(width=width)
+    _hover_bind(btn, bg, fg, hover_bg, hover_fg)
+    return btn
+
+
+def _stop_btn(parent, text, command, width=None):
+    btn = tk.Button(
+        parent, text=text, command=command,
+        bg=STOP_BG, fg="#f87171", activebackground=STOP_HOVER,
+        activeforeground="#fca5a5", font=("Sans", 9, "bold"),
+        bd=0, relief="flat", cursor="hand2",
+        highlightthickness=1, highlightbackground="#5f2020",
+        disabledforeground="#2a1515", padx=8, pady=4,
+    )
+    if width:
+        btn.configure(width=width)
+    _hover_bind(btn, STOP_BG, "#f87171", STOP_HOVER, "#fca5a5")
+    return btn
+
+
+def _hover_bind(btn, normal_bg, normal_fg, hover_bg, hover_fg):
+    def enter(e):
+        if str(btn.cget("state")) != "disabled":
+            btn.configure(bg=hover_bg, fg=hover_fg)
+    def leave(e):
+        if str(btn.cget("state")) != "disabled":
+            btn.configure(bg=normal_bg, fg=normal_fg)
+    btn.bind("<Enter>", enter)
+    btn.bind("<Leave>", leave)
+
+
+def _setup_ttk_styles(root):
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("Vertical.TScrollbar",
+                    background=BG_CARD, bordercolor=BORDER,
+                    arrowcolor=TEXT_DIM, troughcolor=BG_DARK)
+    style.configure("TScale", background=BG_PANEL, troughcolor=BG_CARD)
+    style.configure("TSpinbox", fieldbackground=BG_CARD, foreground=TEXT,
+                    bordercolor=BORDER, arrowcolor=TEXT_DIM)
+    style.configure("TRadiobutton", background=BG_DARK, foreground=TEXT,
+                    focuscolor=BG_DARK, indicatorcolor=BG_CARD)
+    style.map("TRadiobutton",
+              background=[("active", BG_DARK)],
+              indicatorcolor=[("selected", MINT)])
+
+
+# ─────────────────────────────────────────────────────────────
+#  Joint Jog 창
+# ─────────────────────────────────────────────────────────────
+
+class JointJogWindow:
+    def __init__(self, parent_tk, launcher):
+        self.launcher = launcher
+        self.node = launcher.node
+        self.win = tk.Toplevel(parent_tk)
+        self.win.title("Jog 수동 조작")
+        self.win.geometry("900x620")
+        self.win.resizable(True, True)
+        self.win.configure(bg=BG_DARK)
+        self.win.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.step_var = tk.DoubleVar(value=5.0)
+        self.duration_var = tk.DoubleVar(value=3.0)
+        self.tcp_step_var = tk.DoubleVar(value=1.0)
+        self.tcp_duration_var = tk.DoubleVar(value=0.4)
+        self.tcp_frame_var = tk.StringVar(value="bed")
+        self.tcp_pos_var = tk.StringVar(value="TCP: --")
+        self.bed_axes = None
+        self.slider_vars = []
+        self.value_labels = []
+        self.status_var = tk.StringVar(value="준비됨")
+        self._build_ui()
+
+    def _build_ui(self):
+        frame = tk.Frame(self.win, bg=BG_DARK, padx=18, pady=16)
+        frame.pack(fill="both", expand=True)
+
+        tk.Label(frame, text="Jog 수동 조작", font=("Sans", 14, "bold"),
+                 fg=TEXT, bg=BG_DARK).pack(anchor="w")
+
+        notebook = ttk.Notebook(frame)
+        notebook.pack(fill="both", expand=True, pady=(10, 0))
+
+        joint_tab = tk.Frame(notebook, bg=BG_DARK, padx=4, pady=6)
+        tcp_tab = tk.Frame(notebook, bg=BG_DARK, padx=4, pady=6)
+        notebook.add(joint_tab, text="Joint")
+        notebook.add(tcp_tab, text="TCP")
+
+        self._build_joint_tab(joint_tab)
+        self._build_tcp_tab(tcp_tab)
+
+        tk.Label(frame, textvariable=self.status_var, fg=TEXT_DIM, bg=BG_DARK,
+                 font=("Sans", 9)).pack(anchor="w", pady=(10, 0))
+
+    def _build_joint_tab(self, frame):
+        ctrl = tk.Frame(frame, bg=BG_DARK)
+        ctrl.pack(fill="x", pady=(10, 4))
+        tk.Label(ctrl, text="스텝:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        for s in (1.0, 5.0, 10.0):
+            ttk.Radiobutton(ctrl, text=f"{s:.0f}°", variable=self.step_var, value=s).pack(side="left", padx=3)
+        tk.Label(ctrl, text="    이동 시간:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        ttk.Spinbox(ctrl, from_=0.5, to=120.0, increment=0.5,
+                    textvariable=self.duration_var, width=5).pack(side="left", padx=3)
+        tk.Label(ctrl, text="초", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+
+        panel_border = tk.Frame(frame, bg=BORDER)
+        panel_border.pack(fill="x", pady=(8, 4))
+        panel = tk.Frame(panel_border, bg=BG_PANEL, padx=10, pady=8)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(panel, text="목표 위치 (도)", fg=MINT, bg=BG_PANEL,
+                 font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        for i, (lo, hi) in enumerate(JOINT_LIMITS_DEG):
+            var = tk.DoubleVar(value=0.0)
+            self.slider_vars.append(var)
+            row = tk.Frame(panel, bg=BG_PANEL)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=f"J{i+1}", width=3, font=("Monospace", 10, "bold"),
+                     fg=MINT, bg=BG_PANEL).pack(side="left")
+            lbl = tk.Label(row, text="   0.0°", width=9, anchor="e",
+                           fg=TEXT, bg=BG_PANEL, font=("Monospace", 10))
+            lbl.pack(side="left", padx=(4, 0))
+            self.value_labels.append(lbl)
+            _btn(row, " − ", lambda i=i: self._step(i, -1), font=("Sans", 9)).pack(side="left", padx=(6, 0))
+            ttk.Scale(row, from_=lo, to=hi, variable=var, orient="horizontal",
+                      command=lambda v, i=i: self._on_slider(i, float(v))).pack(side="left", padx=4, fill="x", expand=True)
+            _btn(row, " + ", lambda i=i: self._step(i, +1), font=("Sans", 9)).pack(side="left", padx=(0, 6))
+            tk.Label(row, text=f"{lo:.0f}° ~ {hi:.0f}°", fg=TEXT_DIM, bg=BG_PANEL,
+                     font=("Sans", 8), width=14).pack(side="left")
+
+        pose_row = tk.Frame(frame, bg=BG_DARK)
+        pose_row.pack(fill="x", pady=(10, 4))
+        tk.Label(pose_row, text="빠른 자세:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        for name, angles in SAFE_POSES_DEG.items():
+            _btn(pose_row, name, lambda a=angles: self._set_pose(a)).pack(side="left", padx=4)
+        _btn(pose_row, "Home Zero 이동", self._move_home_zero).pack(side="left", padx=(12, 4))
+
+        act = tk.Frame(frame, bg=BG_DARK)
+        act.pack(fill="x", pady=(10, 0))
+        _btn(act, "로봇에서 동기화", self._sync).pack(side="left", padx=(0, 8))
+        _btn(act, "▶  목표로 이동", self._move,
+             bg="#14453a", fg=MINT, hover_bg="#1a5c4c", hover_fg="#b5f5d3",
+             font=("Sans", 11, "bold")).pack(side="left")
+
+    def _build_tcp_tab(self, frame):
+        ctrl = tk.Frame(frame, bg=BG_DARK)
+        ctrl.pack(fill="x", pady=(10, 4))
+        tk.Label(ctrl, text="스텝:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        for s in (0.5, 1.0, 5.0):
+            ttk.Radiobutton(ctrl, text=f"{s:g} mm", variable=self.tcp_step_var, value=s).pack(side="left", padx=3)
+        tk.Label(ctrl, text="    이동 시간:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        ttk.Spinbox(ctrl, from_=0.3, to=20.0, increment=0.1,
+                    textvariable=self.tcp_duration_var, width=5).pack(side="left", padx=3)
+        tk.Label(ctrl, text="초", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        tk.Label(ctrl, text="    기준:", fg=TEXT, bg=BG_DARK, font=("Sans", 10)).pack(side="left")
+        ttk.Radiobutton(ctrl, text="bed", variable=self.tcp_frame_var, value="bed").pack(side="left", padx=3)
+        ttk.Radiobutton(ctrl, text="base", variable=self.tcp_frame_var, value="base").pack(side="left", padx=3)
+
+        panel_border = tk.Frame(frame, bg=BORDER)
+        panel_border.pack(fill="x", pady=(8, 4))
+        panel = tk.Frame(panel_border, bg=BG_PANEL, padx=14, pady=12)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        tk.Label(panel, text="TCP Jog", fg=MINT, bg=BG_PANEL,
+                 font=("Sans", 10, "bold")).pack(anchor="w", pady=(0, 10))
+        tk.Label(panel, textvariable=self.tcp_pos_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Monospace", 10)).pack(anchor="w", pady=(0, 12))
+
+        grid = tk.Frame(panel, bg=BG_PANEL)
+        grid.pack(anchor="w")
+        axes = (("X", 0), ("Y", 1), ("Z", 2))
+        for row_idx, (label, axis) in enumerate(axes):
+            tk.Label(grid, text=label, width=3, font=("Monospace", 11, "bold"),
+                     fg=MINT, bg=BG_PANEL).grid(row=row_idx, column=0, padx=(0, 8), pady=5)
+            _btn(grid, "−", lambda a=axis: self._tcp_jog(a, -1), width=5,
+                 font=("Sans", 12, "bold")).grid(row=row_idx, column=1, padx=4, pady=5)
+            _btn(grid, "+", lambda a=axis: self._tcp_jog(a, +1), width=5,
+                 font=("Sans", 12, "bold")).grid(row=row_idx, column=2, padx=4, pady=5)
+
+        act = tk.Frame(frame, bg=BG_DARK)
+        act.pack(fill="x", pady=(10, 0))
+        _btn(act, "TCP 위치 갱신", self._refresh_tcp).pack(side="left", padx=(0, 8))
+        _btn(act, "로봇에서 Joint 동기화", self._sync).pack(side="left")
+
+    def _on_slider(self, i, value):
+        self.value_labels[i].config(text=f"{value:7.1f}°")
+
+    def _step(self, i, direction):
+        lo, hi = JOINT_LIMITS_DEG[i]
+        nv = max(lo, min(hi, self.slider_vars[i].get() + self.step_var.get() * direction))
+        self.slider_vars[i].set(nv)
+        self.value_labels[i].config(text=f"{nv:7.1f}°")
+
+    def _set_pose(self, angles_deg):
+        for i, d in enumerate(angles_deg):
+            self.slider_vars[i].set(d)
+            self.value_labels[i].config(text=f"{d:7.1f}°")
+
+    def _sync(self):
+        for i, rad in enumerate(self.launcher.current_joint_positions[:6]):
+            d = math.degrees(rad)
+            self.slider_vars[i].set(d)
+            self.value_labels[i].config(text=f"{d:7.1f}°")
+        self.status_var.set("로봇에서 동기화 완료 — [목표로 이동] 버튼을 누르세요")
+
+    def _move(self):
+        target = [math.radians(v.get()) for v in self.slider_vars]
+        astr = "  ".join(f"J{i+1}:{math.degrees(p):6.1f}°" for i, p in enumerate(target))
+        self._send_joint_target(target, float(self.duration_var.get()), astr, max_speed_deg_s=5.0)
+
+    def _send_joint_target(self, target, requested_duration, label, max_speed_deg_s=5.0):
+        msg = JointTrajectory()
+        msg.joint_names = JOINT_NAMES
+        current = list(self.launcher.current_joint_positions[:6])
+        if not self.launcher.joint_state_ready() or len(current) != len(JOINT_NAMES):
+            self.status_var.set("Joint 상태 없음 — 동기화 또는 Robot Launch 확인")
+            return
+        max_delta = max(abs(math.degrees(t - c)) for c, t in zip(current, target))
+        req_dur = max(float(requested_duration), 0.3)
+        dur = max(req_dur, max_delta / max(0.1, float(max_speed_deg_s)))
+        seg = max(1, int(math.ceil(max_delta / 2.0)))
+        sp = JointTrajectoryPoint()
+        sp.positions = current
+        sp.time_from_start = RosDuration(sec=0, nanosec=0)
+        msg.points.append(sp)
+        for step in range(1, seg + 1):
+            r = step / seg
+            pt = JointTrajectoryPoint()
+            pt.positions = [c + (t - c) * r for c, t in zip(current, target)]
+            ts = dur * r
+            pt.time_from_start = RosDuration(sec=int(ts), nanosec=int((ts - int(ts)) * 1e9))
+            msg.points.append(pt)
+        if not self.launcher.trajectory_client.server_is_ready():
+            self.status_var.set("JTC Action 서버 준비 안됨 — Robot Launch 확인")
+            return
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = msg
+        goal.path_tolerance = [self._jtol(n, math.radians(180.0)) for n in JOINT_NAMES]
+        goal.goal_tolerance = [self._jtol(n, math.radians(2.0)) for n in JOINT_NAMES]
+        goal.goal_time_tolerance = RosDuration(sec=10, nanosec=0)
+        fut = self.launcher.trajectory_client.send_goal_async(goal)
+
+        def _resp(f):
+            try:
+                gh = f.result()
+            except Exception as e:
+                self.status_var.set(f"Goal 전송 실패: {e}"); return
+            if gh is None or not gh.accepted:
+                self.status_var.set("JTC에서 Goal 거부됨"); return
+            self.status_var.set(f"수락됨 ({dur:.1f}초, {seg}구간) → {label}")
+            gh.get_result_async().add_done_callback(_res)
+
+        def _res(f):
+            try:
+                r = f.result(); code = r.result.error_code if r and r.result else None
+            except Exception as e:
+                self.status_var.set(f"Goal 결과 실패: {e}"); return
+            self.status_var.set(f"완료 → {label}" if code == 0 else f"JTC 실패: error_code={code}")
+
+        fut.add_done_callback(_resp)
+        self.status_var.set(f"전송 중 ({dur:.1f}초, {seg}구간) → {label}")
+
+    def _current_robot_state(self):
+        state = RobotState()
+        state.joint_state.name = list(JOINT_NAMES)
+        state.joint_state.position = list(self.launcher.current_joint_positions[:6])
+        return state
+
+    def _refresh_tcp(self):
+        self.bed_axes = None
+        if not self.launcher.joint_state_ready():
+            self.status_var.set("Joint 상태 없음 — Robot Launch 확인")
+            return
+        if not self.launcher.fk_client.service_is_ready():
+            self.status_var.set("/compute_fk 없음 — MoveIt Launch 확인")
+            return
+        req = GetPositionFK.Request()
+        req.header.frame_id = BASE_LINK
+        req.fk_link_names = [TCP_LINK]
+        req.robot_state = self._current_robot_state()
+        fut = self.launcher.fk_client.call_async(req)
+        fut.add_done_callback(lambda f: self.win.after(0, lambda: self._handle_tcp_refresh(f)))
+        self.status_var.set("TCP 위치 계산 중...")
+
+    def _handle_tcp_refresh(self, future):
+        try:
+            resp = future.result()
+        except Exception as e:
+            self.status_var.set(f"FK 실패: {e}")
+            return
+        if resp is None or resp.error_code.val != 1 or not resp.pose_stamped:
+            code = None if resp is None else resp.error_code.val
+            self.status_var.set(f"FK 실패: error_code={code}")
+            return
+        p = resp.pose_stamped[0].pose.position
+        self.tcp_pos_var.set(f"TCP: X={p.x*1000.0:7.2f}  Y={p.y*1000.0:7.2f}  Z={p.z*1000.0:7.2f} mm")
+        self.status_var.set("TCP 위치 갱신 완료")
+
+    def _tcp_jog(self, axis, direction):
+        if not self.launcher.joint_state_ready():
+            self.status_var.set("Joint 상태 없음 — Robot Launch 확인")
+            return
+        if not self.launcher.fk_client.service_is_ready():
+            self.status_var.set("/compute_fk 없음 — MoveIt Launch 확인")
+            return
+        if not self.launcher.ik_client.service_is_ready():
+            self.status_var.set("/compute_ik 없음 — MoveIt Launch 확인")
+            return
+        if not self.launcher.trajectory_client.server_is_ready():
+            self.status_var.set("JTC Action 서버 준비 안됨 — Robot Launch 확인")
+            return
+
+        req = GetPositionFK.Request()
+        req.header.frame_id = BASE_LINK
+        req.fk_link_names = [TCP_LINK]
+        req.robot_state = self._current_robot_state()
+        fut = self.launcher.fk_client.call_async(req)
+        fut.add_done_callback(
+            lambda f, a=axis, d=direction: self.win.after(0, lambda: self._handle_fk_for_tcp_jog(f, a, d))
+        )
+        axis_name = "XYZ"[axis]
+        self.status_var.set(f"TCP {axis_name}{'+' if direction > 0 else '-'} jog 준비 중...")
+
+    def _handle_fk_for_tcp_jog(self, future, axis, direction):
+        try:
+            resp = future.result()
+        except Exception as e:
+            self.status_var.set(f"FK 실패: {e}")
+            return
+        if resp is None or resp.error_code.val != 1 or not resp.pose_stamped:
+            code = None if resp is None else resp.error_code.val
+            self.status_var.set(f"FK 실패: error_code={code}")
+            return
+
+        pose = resp.pose_stamped[0].pose
+        try:
+            direction_vec = self._tcp_direction_vector(axis)
+        except RuntimeError as e:
+            self.status_var.set(str(e))
+            return
+        step_m = float(self.tcp_step_var.get()) * 0.001 * float(direction)
+        pose.position.x += direction_vec[0] * step_m
+        pose.position.y += direction_vec[1] * step_m
+        pose.position.z += direction_vec[2] * step_m
+
+        req = GetPositionIK.Request()
+        req.ik_request.group_name = PLANNING_GROUP
+        req.ik_request.robot_state = self._current_robot_state()
+        req.ik_request.avoid_collisions = True
+        req.ik_request.ik_link_name = TCP_LINK
+        req.ik_request.pose_stamped = PoseStamped()
+        req.ik_request.pose_stamped.header.frame_id = BASE_LINK
+        req.ik_request.pose_stamped.pose = pose
+        req.ik_request.timeout = ros_duration(0.5)
+        fut = self.launcher.ik_client.call_async(req)
+        fut.add_done_callback(
+            lambda f, a=axis, d=direction: self.win.after(0, lambda: self._handle_tcp_ik(f, a, d))
+        )
+        axis_name = "XYZ"[axis]
+        self.status_var.set(
+            f"TCP {self.tcp_frame_var.get()} {axis_name}{'+' if direction > 0 else '-'} IK 계산 중..."
+        )
+
+    def _tcp_direction_vector(self, axis):
+        if self.tcp_frame_var.get() == "base":
+            return ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])[axis]
+        axes = self._load_bed_axes()
+        return axes[axis]
+
+    def _load_bed_axes(self):
+        if self.bed_axes is not None:
+            return self.bed_axes
+        try:
+            with open(BED_CONFIG_PATH, "r") as f:
+                cfg = yaml.safe_load(f) or {}
+        except OSError as e:
+            raise RuntimeError(f"bed_config.yaml 읽기 실패: {e}")
+
+        bed = cfg.get("bed", {}) or {}
+        cal = bed.get("calibration", {}) or {}
+        source = cal if cal.get("enabled", False) else bed
+        axis_u = _unit_vec(source.get("axis_u"), [1.0, 0.0, 0.0])
+        axis_v = _unit_vec(source.get("axis_v"), [0.0, 1.0, 0.0])
+        normal = _unit_vec(source.get("normal"), [0.0, 0.0, 1.0])
+        self.bed_axes = (axis_u, axis_v, normal)
+        return self.bed_axes
+
+    def _handle_tcp_ik(self, future, axis, direction):
+        try:
+            resp = future.result()
+        except Exception as e:
+            self.status_var.set(f"IK 실패: {e}")
+            return
+        if resp is None or resp.error_code.val != 1:
+            code = None if resp is None else resp.error_code.val
+            self.status_var.set(f"IK 실패: error_code={code}")
+            return
+
+        pos_by_name = dict(zip(resp.solution.joint_state.name, resp.solution.joint_state.position))
+        if not all(name in pos_by_name for name in JOINT_NAMES):
+            self.status_var.set("IK 결과에 필요한 joint가 없음")
+            return
+
+        current = list(self.launcher.current_joint_positions[:6])
+        target = []
+        for i, name in enumerate(JOINT_NAMES):
+            raw = float(pos_by_name[name])
+            cur = current[i]
+            nearest = cur + ((raw - cur + math.pi) % (2.0 * math.pi) - math.pi)
+            lo, hi = JOINT_LIMITS_DEG[i]
+            deg = math.degrees(nearest)
+            if deg < lo - 0.1 or deg > hi + 0.1:
+                self.status_var.set(f"IK 결과가 J{i+1} limit 초과: {deg:.1f}°")
+                return
+            target.append(nearest)
+
+        axis_name = "XYZ"[axis]
+        step_label = (
+            f"TCP {self.tcp_frame_var.get()} "
+            f"{axis_name}{'+' if direction > 0 else '-'} {float(self.tcp_step_var.get()):g}mm"
+        )
+        self._send_joint_target(
+            target,
+            float(self.tcp_duration_var.get()),
+            step_label,
+            max_speed_deg_s=15.0,
+        )
+
+    def _move_home_zero(self):
+        if not messagebox.askyesno("Home Zero 이동",
+                                   "모든 Joint를 [0,0,0,0,0,0]도로 이동할까요?", parent=self.win):
+            return
+        self.launcher.launch(COMMAND_BY_LABEL["Home Zero"])
+        self.status_var.set("Home Zero 터미널 실행됨")
+
+    @staticmethod
+    def _jtol(name, position):
+        t = JointTolerance(); t.name = name; t.position = float(position)
+        t.velocity = 0.0; t.acceleration = 0.0; return t
+
+    def _on_close(self):
+        self.win.destroy()
+
+
+# ─────────────────────────────────────────────────────────────
+#  메인 대시보드
+# ─────────────────────────────────────────────────────────────
+
+class LauncherGui:
+    def __init__(self, root, node):
+        self.root = root
+        self.node = node
+        self.root.title("로봇 시스템 대시보드")
+        self.root.geometry("1280x800")
+        self.root.minsize(1060, 680)
+        self.root.configure(bg=BG_DARK)
+
+        self.status_var = tk.StringVar(value="준비됨")
+        self.robot_ready_var = tk.StringVar(value="--")
+        self.moveit_ready_var = tk.StringVar(value="--")
+        self.logging_ready_var = tk.StringVar(value="--")
+        self.extruder_ready_var = tk.StringVar(value="--")
+        self.extruder_last_var = tk.StringVar(value="Extruder: 대기중")
+        self.joint_vars = [tk.StringVar(value=f"J{i}: --") for i in range(1, 7)]
+        self.hall_vars = [tk.StringVar(value=f"H{i}: --") for i in range(1, 7)]
+        self.last_joint_var = tk.StringVar(value="Joint 상태: 대기중")
+        self.last_hall_var = tk.StringVar(value="Hall 상태: 대기중")
+        self.tcp_status_var = tk.StringVar(value="TCP: 대기중")
+        self.tcp_base_vars = [tk.StringVar(value=f"{axis}: --") for axis in ("X", "Y", "Z")]
+        self.tcp_bed_vars = [tk.StringVar(value=f"{axis}: --") for axis in ("X", "Y", "Z")]
+        self.tcp_age_var = tk.StringVar(value="Joint age: --")
+        self.hall_labels = []
+        self.buttons = {}
+        self.stop_buttons = {}
+        self.status_indicators = {}
+        self.status_value_labels = {}
+        self.current_joint_positions = [0.0] * 6
+        self.have_joint_state = False
+        self.last_joint_state_time = 0.0
+        self._tcp_fk_pending = False
+        self._bed_frame_cache = None
+        self._bed_frame_mtime = None
+        self._jog_window = None
+        # Robot Launch 시 CAN CSV 로깅 자동 시작 여부 (기본 OFF — 로그가 수 GB로 커짐)
+        self.can_logging_var = tk.BooleanVar(value=False)
+
+        self.cancel_client = self.node.create_client(
+            CancelGoal, "/my_robot_arm_controller/follow_joint_trajectory/_action/cancel_goal")
+        self.fk_client = self.node.create_client(GetPositionFK, "/compute_fk")
+        self.ik_client = self.node.create_client(GetPositionIK, "/compute_ik")
+        self.trajectory_client = ActionClient(
+            self.node, FollowJointTrajectory, "/my_robot_arm_controller/follow_joint_trajectory")
+        self.joint_sub = self.node.create_subscription(
+            JointState, "/joint_states", self.joint_state_callback, 10)
+        self.hall_sub = self.node.create_subscription(
+            Int32MultiArray, "/hall_states", self.hall_state_callback, 10)
+        self.extruder_command_pub = self.node.create_publisher(String, EXTRUDER_COMMAND_TOPIC, 10)
+        self.extruder_status_sub = self.node.create_subscription(
+            String, EXTRUDER_STATUS_TOPIC, self.extruder_status_callback, 10)
+
+        _setup_ttk_styles(root)
+
+        # ── 메인 컨테이너 ──
+        main = tk.Frame(root, bg=BG_DARK, padx=20, pady=14)
+        main.pack(fill="both", expand=True)
+
+        # ═══ 헤더 ═══
+        hdr = tk.Frame(main, bg=BG_DARK)
+        hdr.pack(fill="x")
+        left = tk.Frame(hdr, bg=BG_DARK)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text="로봇 시스템 대시보드", font=("Sans", 20, "bold"),
+                 fg=TEXT, bg=BG_DARK).pack(anchor="w")
+        tk.Label(left, text="Bringup  ·  Motion  ·  Extrusion  ·  Logging",
+                 fg=TEXT_DIM, bg=BG_DARK, font=("Sans", 10)).pack(anchor="w", pady=(2, 0))
+        can_log_chk = tk.Checkbutton(
+            left, text="CAN 로깅 (Robot Launch 시작 시)", variable=self.can_logging_var,
+            fg=TEXT_DIM, bg=BG_DARK, activebackground=BG_DARK, activeforeground=TEXT,
+            selectcolor=BG_DARK, font=("Sans", 10), bd=0, highlightthickness=0,
+            cursor="hand2", anchor="w",
+            command=lambda: self.status_var.set(
+                "CAN 로깅 " + ("ON — 다음 Robot Launch부터 기록" if self.can_logging_var.get()
+                              else "OFF — 다음 Robot Launch는 기록 안 함")))
+        can_log_chk.pack(anchor="w", pady=(4, 0))
+        right = tk.Frame(hdr, bg=BG_DARK)
+        right.pack(side="right")
+        _btn(right, "Robot 종료", self.stop_robot_launch,
+             fg=AMBER, hover_fg="#fbbf24", font=("Sans", 10)).pack(side="left", padx=(0, 8))
+        _btn(right, "MoveIt 종료", self.stop_moveit_launch,
+             fg=AMBER, hover_fg="#fbbf24", font=("Sans", 10)).pack(side="left", padx=(0, 8))
+        _btn(right, "ROS 전체 종료", self.stop_ros_processes,
+             fg=AMBER, hover_fg="#fbbf24", font=("Sans", 10)).pack(side="left", padx=(0, 8))
+        _btn(right, "런처 종료", self.close_launcher,
+             fg=TEXT_DIM, hover_fg=TEXT, font=("Sans", 10)).pack(side="left", padx=(0, 10))
+        stop_all = tk.Button(right, text="■  전체 정지", command=self.emergency_stop,
+                             bg="#dc2626", fg="#ffffff", activebackground="#b91c1c",
+                             activeforeground="#ffffff", font=("Sans", 14, "bold"),
+                             bd=0, relief="flat", padx=22, pady=10, cursor="hand2",
+                             highlightthickness=2, highlightbackground="#ef4444")
+        stop_all.pack(side="left")
+        _hover_bind(stop_all, "#dc2626", "#ffffff", "#b91c1c", "#ffffff")
+
+        # 민트 액센트 라인
+        tk.Frame(main, bg=MINT, height=2).pack(fill="x", pady=(12, 0))
+
+        body = tk.Frame(main, bg=BG_DARK)
+        body.pack(fill="both", expand=True)
+        left_col = tk.Frame(body, bg=BG_DARK)
+        left_col.pack(side="left", fill="both", expand=True)
+        right_col = tk.Frame(body, bg=BG_DARK, width=330)
+        right_col.pack(side="right", fill="y", padx=(14, 0), pady=(12, 0))
+        right_col.pack_propagate(False)
+
+        # ═══ 상태 카드 ═══
+        cards = tk.Frame(left_col, bg=BG_DARK)
+        cards.pack(fill="x", pady=(12, 0))
+        for c in range(4):
+            cards.columnconfigure(c, weight=1, uniform="st")
+        self._add_status_card(cards, 0, "Robot", self.robot_ready_var)
+        self._add_status_card(cards, 1, "MoveIt", self.moveit_ready_var)
+        self._add_status_card(cards, 2, "Extruder", self.extruder_ready_var)
+        self._add_status_card(cards, 3, "Logging", self.logging_ready_var)
+
+        # ═══ 실시간 모니터링 ═══
+        self._add_monitor_panel(left_col)
+
+        # ═══ 작업 흐름 ═══
+        wf_hdr = tk.Frame(left_col, bg=BG_DARK)
+        wf_hdr.pack(fill="x", pady=(14, 0))
+        tk.Label(wf_hdr, text="작업 흐름", fg=MINT, bg=BG_DARK,
+                 font=("Sans", 10, "bold")).pack(side="left")
+        tk.Frame(wf_hdr, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, padx=(10, 0), pady=1)
+
+        scroll_border = tk.Frame(left_col, bg=BORDER)
+        scroll_border.pack(fill="both", expand=True, pady=(6, 0))
+        scroll_inner = tk.Frame(scroll_border, bg=BG_DARK)
+        scroll_inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        canvas = tk.Canvas(scroll_inner, bg=BG_DARK, highlightthickness=0, bd=0)
+        vsb = ttk.Scrollbar(scroll_inner, orient="vertical", command=canvas.yview)
+        bf = tk.Frame(canvas, bg=BG_DARK)
+        bf.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        bw = canvas.create_window((0, 0), window=bf, anchor="nw")
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(bw, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        for idx, group in enumerate(WORKFLOW):
+            if idx > 0:
+                tk.Frame(bf, bg=BORDER, height=1).pack(fill="x", pady=(10, 0), padx=4)
+            sec = tk.Frame(bf, bg=BG_DARK)
+            sec.pack(fill="x", pady=(8, 2), padx=4)
+            tk.Label(sec, text="●", fg=MINT, bg=BG_DARK, font=("Sans", 8)).pack(side="left")
+            tk.Label(sec, text=f"  {group['section']}", fg=MINT, bg=BG_DARK,
+                     font=("Sans", 11, "bold")).pack(side="left")
+            for label in group["items"]:
+                self._add_button_row(bf, COMMAND_BY_LABEL[label])
+
+        self._add_tcp_live_panel(right_col)
+
+        # ═══ 상태 바 ═══
+        bar = tk.Frame(main, bg=BG_DARK)
+        bar.pack(fill="x", pady=(8, 0))
+        _btn(bar, "상태 새로고침", self.refresh_state, font=("Sans", 9)).pack(side="left")
+        tk.Label(bar, textvariable=self.status_var, fg=TEXT_DIM, bg=BG_DARK,
+                 font=("Sans", 9)).pack(side="left", padx=(12, 0))
+
+        self.refresh_state()
+        self.update_tcp_live()
+        self.spin_ros()
+
+    # ── 상태 카드 (왼쪽 색상 바 포함) ──
+
+    def _add_status_card(self, parent, col, title, var):
+        outer = tk.Frame(parent, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+        outer.grid(row=0, column=col, sticky="nsew",
+                   padx=(0 if col == 0 else 4, 0 if col == 3 else 4), pady=2)
+
+        accent = tk.Frame(outer, bg=TEXT_DIM, width=4)
+        accent.pack(side="left", fill="y")
+        accent.pack_propagate(False)
+        self.status_indicators[title] = accent
+
+        body = tk.Frame(outer, bg=BG_CARD, padx=12, pady=10)
+        body.pack(side="left", fill="both", expand=True)
+
+        tk.Label(body, text=title.upper(), fg=TEXT_DIM, bg=BG_CARD,
+                 font=("Sans", 9, "bold")).pack(anchor="w")
+        vl = tk.Label(body, textvariable=var, fg=TEXT, bg=BG_CARD,
+                      font=("Sans", 16, "bold"), anchor="w")
+        vl.pack(anchor="w", pady=(4, 0))
+        self.status_value_labels[title] = vl
+
+    # ── 실시간 모니터링 패널 ──
+
+    def _add_monitor_panel(self, parent):
+        hdr = tk.Frame(parent, bg=BG_DARK)
+        hdr.pack(fill="x", pady=(14, 0))
+        tk.Label(hdr, text="실시간 모니터링", fg=MINT, bg=BG_DARK,
+                 font=("Sans", 10, "bold")).pack(side="left")
+        tk.Frame(hdr, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, padx=(10, 0), pady=1)
+
+        panel_border = tk.Frame(parent, bg=BORDER)
+        panel_border.pack(fill="x", pady=(6, 0))
+        panel = tk.Frame(panel_border, bg=BG_PANEL, padx=14, pady=10)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        jf = tk.Frame(panel, bg=BG_PANEL)
+        jf.pack(fill="x")
+        tk.Label(jf, text="Joint 각도", width=10, font=("Sans", 10, "bold"),
+                 fg=TEXT_DIM, bg=BG_PANEL, anchor="w").pack(side="left")
+        for v in self.joint_vars:
+            tk.Label(jf, textvariable=v, width=10, fg=MINT, bg=BG_PANEL,
+                     font=("Monospace", 11), anchor="e").pack(side="left", padx=2)
+
+        hf = tk.Frame(panel, bg=BG_PANEL)
+        hf.pack(fill="x", pady=(6, 0))
+        tk.Label(hf, text="Hall 센서", width=10, font=("Sans", 10, "bold"),
+                 fg=TEXT_DIM, bg=BG_PANEL, anchor="w").pack(side="left")
+        for v in self.hall_vars:
+            lb = tk.Label(hf, textvariable=v, width=10, fg=TEXT_DIM, bg=BG_PANEL,
+                          font=("Monospace", 11), anchor="e")
+            lb.pack(side="left", padx=2)
+            self.hall_labels.append(lb)
+
+        ts = tk.Frame(panel, bg=BG_PANEL)
+        ts.pack(fill="x", pady=(6, 0))
+        tk.Label(ts, textvariable=self.last_joint_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Sans", 8)).pack(side="left", padx=(0, 16))
+        tk.Label(ts, textvariable=self.last_hall_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Sans", 8)).pack(side="left")
+
+        ef = tk.Frame(panel, bg=BG_PANEL)
+        ef.pack(fill="x", pady=(8, 0))
+        tk.Label(ef, textvariable=self.extruder_last_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Sans", 9)).pack(side="left", fill="x", expand=True)
+        _btn(ef, "Extruder 상태 조회", self.request_extruder_status,
+             font=("Sans", 9)).pack(side="left", padx=(8, 0))
+        _stop_btn(ef, "Extruder 전체 정지", self.stop_all_extruder).pack(side="left", padx=(6, 0))
+
+    def _add_tcp_live_panel(self, parent):
+        hdr = tk.Frame(parent, bg=BG_DARK)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="TCP Live", fg=MINT, bg=BG_DARK,
+                 font=("Sans", 10, "bold")).pack(side="left")
+        tk.Frame(hdr, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, padx=(10, 0), pady=1)
+
+        panel_border = tk.Frame(parent, bg=BORDER)
+        panel_border.pack(fill="x", pady=(6, 0))
+        panel = tk.Frame(panel_border, bg=BG_PANEL, padx=14, pady=12)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        tk.Label(panel, textvariable=self.tcp_status_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Sans", 9)).pack(anchor="w")
+        tk.Label(panel, textvariable=self.tcp_age_var, fg=TEXT_DIM, bg=BG_PANEL,
+                 font=("Sans", 8)).pack(anchor="w", pady=(2, 12))
+
+        tk.Label(panel, text="base_link", fg=MINT, bg=BG_PANEL,
+                 font=("Sans", 9, "bold")).pack(anchor="w")
+        for var in self.tcp_base_vars:
+            self._add_tcp_value_row(panel, var)
+
+        tk.Frame(panel, bg=BORDER, height=1).pack(fill="x", pady=12)
+
+        tk.Label(panel, text="bed frame", fg=MINT, bg=BG_PANEL,
+                 font=("Sans", 9, "bold")).pack(anchor="w")
+        for var in self.tcp_bed_vars:
+            self._add_tcp_value_row(panel, var)
+
+        actions = tk.Frame(panel, bg=BG_PANEL)
+        actions.pack(fill="x", pady=(14, 0))
+        _btn(actions, "TCP 갱신", self.update_tcp_live, font=("Sans", 9)).pack(side="left")
+        _btn(actions, "Bed축 다시읽기", self.reload_bed_frame,
+             font=("Sans", 9)).pack(side="left", padx=(6, 0))
+
+    def _add_tcp_value_row(self, parent, var):
+        tk.Label(parent, textvariable=var, fg=TEXT, bg=BG_PANEL,
+                 font=("Monospace", 15, "bold"), anchor="e").pack(fill="x", pady=2)
+
+    # ── 작업 흐름 버튼 행 ──
+
+    def _add_button_row(self, bf, item):
+        row = tk.Frame(bf, bg=BG_DARK)
+        row.pack(fill="x", pady=2, padx=8)
+
+        button = _btn(row, item["label"], lambda i=item: self.launch(i), width=22)
+        button.pack(side="left")
+        self.buttons[item["label"]] = button
+
+        wl = 340
+        if item["label"] in STOPPABLE_LABELS:
+            sb = _stop_btn(row, "정지", lambda i=item: self.stop(i), width=6)
+            sb.pack(side="left", padx=(6, 0))
+            self.stop_buttons[item["label"]] = sb
+            wl = 280
+
+        tk.Label(row, text=item["description"], wraplength=wl, justify="left",
+                 fg=TEXT_DIM, bg=BG_DARK, anchor="w", font=("Sans", 9)).pack(
+            side="left", padx=(12, 0), fill="x", expand=True)
+
+    def _current_robot_state(self):
+        state = RobotState()
+        state.joint_state.name = list(JOINT_NAMES)
+        state.joint_state.position = list(self.current_joint_positions[:6])
+        return state
+
+    def reload_bed_frame(self):
+        self._bed_frame_cache = None
+        self._bed_frame_mtime = None
+        self.status_var.set("Bed frame 다시 읽기 요청됨")
+        self.update_tcp_live()
+
+    def _load_bed_frame(self):
+        try:
+            mtime = os.path.getmtime(BED_CONFIG_PATH)
+        except OSError:
+            return None
+        if self._bed_frame_cache is not None and self._bed_frame_mtime == mtime:
+            return self._bed_frame_cache
+
+        try:
+            with open(BED_CONFIG_PATH, "r") as f:
+                cfg = yaml.safe_load(f) or {}
+        except OSError:
+            return None
+
+        bed = cfg.get("bed", {}) or {}
+        cal = bed.get("calibration", {}) or {}
+        source = cal if cal.get("enabled", False) else bed
+        raw_origin = source.get("origin")
+        if isinstance(raw_origin, dict):
+            raw_origin = raw_origin.get("position")
+        if raw_origin is None:
+            raw_origin = (bed.get("origin", {}) or {}).get("position")
+        try:
+            origin = [float(raw_origin[0]), float(raw_origin[1]), float(raw_origin[2])]
+        except (TypeError, ValueError, IndexError):
+            return None
+
+        frame = {
+            "origin": origin,
+            "axis_u": _unit_vec(source.get("axis_u"), [1.0, 0.0, 0.0]),
+            "axis_v": _unit_vec(source.get("axis_v"), [0.0, 1.0, 0.0]),
+            "normal": _unit_vec(source.get("normal"), [0.0, 0.0, 1.0]),
+        }
+        self._bed_frame_cache = frame
+        self._bed_frame_mtime = mtime
+        return frame
+
+    def update_tcp_live(self):
+        if self._tcp_fk_pending:
+            return
+        if not self.joint_state_ready(max_age_sec=2.0):
+            self.tcp_status_var.set("TCP: joint state 대기")
+            self.tcp_age_var.set("Joint age: --")
+            self.root.after(250, self.update_tcp_live)
+            return
+        if not self.fk_client.service_is_ready():
+            self.tcp_status_var.set("TCP: MoveIt FK OFF")
+            self.root.after(700, self.update_tcp_live)
+            return
+
+        req = GetPositionFK.Request()
+        req.header.frame_id = BASE_LINK
+        req.fk_link_names = [TCP_LINK]
+        req.robot_state = self._current_robot_state()
+        self._tcp_fk_pending = True
+        fut = self.fk_client.call_async(req)
+        fut.add_done_callback(lambda f: self.root.after(0, lambda: self._handle_live_fk(f)))
+
+    def _handle_live_fk(self, future):
+        self._tcp_fk_pending = False
+        try:
+            resp = future.result()
+        except Exception as e:
+            self.tcp_status_var.set(f"TCP: FK 실패 {e}")
+            self.root.after(500, self.update_tcp_live)
+            return
+
+        if resp is None or resp.error_code.val != 1 or not resp.pose_stamped:
+            code = None if resp is None else resp.error_code.val
+            self.tcp_status_var.set(f"TCP: FK error {code}")
+            self.root.after(500, self.update_tcp_live)
+            return
+
+        p = resp.pose_stamped[0].pose.position
+        xyz = [float(p.x), float(p.y), float(p.z)]
+        for axis, value, var in zip(("X", "Y", "Z"), xyz, self.tcp_base_vars):
+            var.set(f"{axis}: {value * 1000.0:8.2f} mm")
+
+        frame = self._load_bed_frame()
+        if frame is None:
+            for axis, var in zip(("X", "Y", "Z"), self.tcp_bed_vars):
+                var.set(f"{axis}:       -- mm")
+        else:
+            rel = [xyz[i] - frame["origin"][i] for i in range(3)]
+            bed_xyz = [
+                _dot3(rel, frame["axis_u"]),
+                _dot3(rel, frame["axis_v"]),
+                _dot3(rel, frame["normal"]),
+            ]
+            for axis, value, var in zip(("X", "Y", "Z"), bed_xyz, self.tcp_bed_vars):
+                var.set(f"{axis}: {value * 1000.0:8.2f} mm")
+
+        age = time.time() - self.last_joint_state_time
+        self.tcp_age_var.set(f"Joint age: {age:.2f}s")
+        self.tcp_status_var.set(f"TCP: {time.strftime('%H:%M:%S')}")
+        self.root.after(200, self.update_tcp_live)
+
+    # ── ROS2 콜백 ──
+
+    def joint_state_callback(self, msg):
+        import time as _t
+        seen = 0
+        for name, pos in zip(msg.name, msg.position):
+            idx = JOINT_NAME_TO_IDX.get(name)
+            if idx is None:
+                continue
+            self.current_joint_positions[idx] = pos
+            self.joint_vars[idx].set(f"J{idx+1}: {pos * 180.0 / math.pi:6.1f}")
+            seen += 1
+        if seen == len(JOINT_NAMES):
+            self.have_joint_state = True
+            self.last_joint_state_time = time.time()
+        self.last_joint_var.set(f"Joint 상태: {_t.strftime('%H:%M:%S')}")
+
+    def joint_state_ready(self, max_age_sec=1.0):
+        return self.have_joint_state and (time.time() - self.last_joint_state_time) <= max_age_sec
+
+    def hall_state_callback(self, msg):
+        import time as _t
+        for idx in range(min(6, len(msg.data))):
+            val = int(msg.data[idx])
+            self.hall_vars[idx].set(f"H{idx+1}: {val}")
+            self.hall_labels[idx].configure(fg=GREEN if val else RED)
+        self.last_hall_var.set(f"Hall 상태: {_t.strftime('%H:%M:%S')}")
+
+    def extruder_status_callback(self, msg):
+        self.extruder_last_var.set(f"Extruder: {time.strftime('%H:%M:%S')}  {msg.data.strip()}")
+
+    def publish_extruder_command(self, line):
+        m = String(); m.data = line; self.extruder_command_pub.publish(m)
+
+    def request_extruder_status(self):
+        self.publish_extruder_command("STATUS")
+        self.status_var.set("Extruder: STATUS 요청 전송")
+
+    def stop_all_extruder(self):
+        for motor in EXTRUDER_MOTORS:
+            self.publish_extruder_command(f"STOP {motor}")
+        self.status_var.set("Extruder: STOP A/B/C 전송")
+
+    # ── 제어 동작 ──
+
+    def emergency_stop(self):
+        try:
+            os.unlink(HOME_ZERO_LOCK)
+        except FileNotFoundError:
+            pass
+        self.stop_all_extruder()
+        if not self.cancel_client.service_is_ready():
+            self.status_var.set("정지: cancel 서비스에 연결할 수 없음 — Robot Launch 확인하세요")
+            return
+        req = CancelGoal.Request()
+        fut = self.cancel_client.call_async(req)
+        def _done(f):
+            try:
+                r = f.result(); n = len(r.goals_canceling) if r else 0
+                self.status_var.set(f"정지: 진행 중이던 동작 {n}개 취소함")
+            except Exception as e:
+                self.status_var.set(f"정지 요청 실패: {e}")
+        fut.add_done_callback(_done)
+        self.status_var.set("정지: 정지 요청 전송함...")
+
+    def stop(self, item):
+        pat = STOP_PATTERNS.get(item["label"])
+        if not pat:
+            return
+        try:
+            r = subprocess.run(["pkill", "-INT", "-f", pat],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=2.0, check=False)
+        except (subprocess.TimeoutExpired, Exception) as e:
+            self.status_var.set(f"정지 실패: {e}"); return
+        self.status_var.set(
+            f"정지 중: {item['label']} (Ctrl-C 신호 전송됨)" if r.returncode == 0
+            else f"실행 중이 아님: {item['label']}")
+
+    def _stop_patterns(self, title, patterns):
+        pids = []
+        for pat in patterns:
+            pids.extend(pids_for_pattern(pat))
+        if not pids:
+            self.status_var.set(f"{title}: 실행 중인 프로세스 없음")
+            return
+        terminate_pids(pids, signal.SIGINT)
+        self.status_var.set(f"{title}: Ctrl-C 신호 전송 ({len(set(pids))}개 PID)")
+        self.root.after(1500, self.refresh_state)
+
+    def stop_robot_launch(self):
+        self._stop_patterns(
+            "Robot Launch 종료",
+            [
+                "ros2 launch my_robot_ros2_control my_robot.launch.py",
+                "controller_manager/ros2_control_node",
+                "robot_state_publisher/robot_state_publisher",
+                "my_robot_hall_bridge/hall_bridge_node",
+                "my_robot_ros2_control/extruder_serial_node",
+            ],
+        )
+
+    def stop_moveit_launch(self):
+        self._stop_patterns(
+            "MoveIt 종료",
+            [
+                "ros2 launch my_robot_ros2_control moveit.launch.py",
+                "moveit_ros_move_group/move_group",
+                "rviz2/rviz2",
+            ],
+        )
+
+    def stop_ros_processes(self):
+        if not messagebox.askyesno(
+            "ROS 전체 종료",
+            "Robot Launch, MoveIt, Run Stacking, RViz, 보조 ROS 노드를 종료합니다.\n\n"
+            "런처 GUI는 유지됩니다. 계속할까요?"):
+            return
+        try:
+            if self.cancel_client.service_is_ready():
+                self.cancel_client.call_async(CancelGoal.Request())
+        except Exception:
+            pass
+        try:
+            os.unlink(HOME_ZERO_LOCK)
+        except FileNotFoundError:
+            pass
+        self.stop_all_extruder()
+        self._stop_patterns("ROS 전체 종료", RESET_PROCESS_PATTERNS)
+
+    def close_launcher(self):
+        self.root.destroy()
+
+    def reset_ros_and_relaunch(self):
+        if not messagebox.askyesno(
+            "ROS 리셋 + 재실행",
+            "진행 중인 Robot Launch, MoveIt, Run Stacking, RViz, 관련 ROS 노드를 모두 종료하고 "
+            "런처 GUI만 다시 시작합니다.\n\n로봇이 움직이는 중이면 먼저 STOP을 보낸 뒤 종료합니다. 계속할까요?"):
+            return
+        self.status_var.set("리셋: trajectory cancel 후 ROS 프로세스 종료 중...")
+        try:
+            if self.cancel_client.service_is_ready():
+                self.cancel_client.call_async(CancelGoal.Request())
+        except Exception:
+            pass
+        try:
+            os.unlink(HOME_ZERO_LOCK)
+        except FileNotFoundError:
+            pass
+        pids = []
+        for pat in RESET_PROCESS_PATTERNS + LAUNCHER_PROCESS_PATTERNS:
+            pids.extend(pids_for_pattern(pat))
+        terminate_pids(pids, signal.SIGINT)
+        try:
+            subprocess.Popen(
+                ["bash", os.path.join(HOME, "start_robot_launcher.sh")],
+                env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":1")},
+                start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            messagebox.showerror("재실행 실패", str(e)); return
+        self.root.after(250, self.root.destroy)
+
+    def spin_ros(self):
+        rclpy.spin_once(self.node, timeout_sec=0.0)
+        self.root.after(50, self.spin_ros)
+
+    # ── 상태 관리 ──
+
+    def refresh_state(self):
+        robot_ok = run_sourced_probe(SERVICE_CHECKS["Robot Launch"])
+        moveit_ok = run_sourced_probe(SERVICE_CHECKS["MoveIt Launch"])
+        log_ok = run_sourced_probe(SERVICE_CHECKS["Logging GUI"])
+        ext_gui_ok = run_sourced_probe(SERVICE_CHECKS["Extruder GUI"])
+        ext_node_ok = run_sourced_probe(SERVICE_CHECKS["Extruder Node"])
+        js_ok = process_running(STOP_PATTERNS["Joint States"])
+
+        self.stop_buttons["Robot Launch"].configure(state="normal" if robot_ok else "disabled")
+        self.stop_buttons["MoveIt Launch"].configure(state="normal" if moveit_ok else "disabled")
+        self.stop_buttons["Logging GUI"].configure(state="normal" if log_ok else "disabled")
+        self.stop_buttons["Extruder GUI"].configure(state="normal" if ext_gui_ok else "disabled")
+        self.stop_buttons["Joint States"].configure(state="normal" if js_ok else "disabled")
+
+        self.robot_ready_var.set("ON" if robot_ok else "OFF")
+        self.moveit_ready_var.set("ON" if moveit_ok else "OFF")
+        self.logging_ready_var.set("ON" if log_ok else "OFF")
+        self.extruder_ready_var.set("ON" if ext_node_ok else "OFF")
+
+        for title, ok in [("Robot", robot_ok), ("MoveIt", moveit_ok),
+                           ("Extruder", ext_node_ok), ("Logging", log_ok)]:
+            c = GREEN if ok else RED
+            self.status_indicators[title].configure(bg=c)
+            self.status_value_labels[title].configure(fg=c)
+
+        self._set_button_state("Park Robot", "normal" if robot_ok else "disabled")
+        self._set_button_state("Confirm J2+J4 Stopper", "normal")
+        self._set_button_state("J2+J4 Free", "normal" if robot_ok else "disabled")
+        self._set_button_state("Set J2+J4 Origin", "normal" if robot_ok else "disabled")
+        self.buttons["Robot Launch"].configure(state="disabled" if robot_ok else "normal")
+        self.buttons["Robot Launch 100Hz"].configure(state="disabled" if robot_ok else "normal")
+        self.buttons["Robot Launch 50Hz"].configure(state="disabled" if robot_ok else "normal")
+        self.buttons["Robot Launch 20Hz"].configure(state="disabled" if robot_ok else "normal")
+        self.buttons["MoveIt Launch"].configure(
+            state="normal" if robot_ok and not moveit_ok else "disabled")
+        self.buttons["Joint States"].configure(state="normal" if robot_ok else "disabled")
+        self._set_button_state("Teaching ON", "normal" if robot_ok else "disabled")
+        self._set_button_state("Teaching OFF", "normal" if robot_ok else "disabled")
+        self._set_button_state("Bed Free ON", "normal" if robot_ok else "disabled")
+        self._set_button_state("Bed Free OFF", "normal" if robot_ok else "disabled")
+        self._set_button_state("Teach Bed", "normal" if robot_ok else "disabled")
+        self._set_button_state("Teach Bed 4-Point", "normal" if robot_ok else "disabled")
+        self._set_button_state("Teach Bed (Joints)", "normal" if robot_ok else "disabled")
+        ha = home_zero_active()
+        self.buttons["Run Stacking"].configure(
+            state="normal" if robot_ok and moveit_ok and not ha else "disabled")
+        self.buttons["Joint Jog"].configure(state="normal" if robot_ok else "disabled")
+        self.buttons["Logging GUI"].configure(state="disabled" if log_ok else "normal")
+        self.buttons["Extruder GUI"].configure(state="disabled" if ext_gui_ok else "normal")
+        self.buttons["CAN Logging Status"].configure(state="normal" if robot_ok else "disabled")
+        if ext_node_ok:
+            self.publish_extruder_command("STATUS")
+        self.root.after(2500, self.refresh_state)
+
+    def _set_button_state(self, label, state):
+        b = self.buttons.get(label)
+        if b is not None:
+            b.configure(state=state)
+
+    def open_jog_window(self):
+        if self._jog_window is not None:
+            try:
+                if self._jog_window.win.winfo_exists():
+                    self._jog_window.win.lift(); return
+            except tk.TclError:
+                pass
+        self._jog_window = JointJogWindow(self.root, self)
+
+    def launch(self, item):
+        if item["command"] == "__jog__":
+            self.open_jog_window(); return
+        rl = {"Robot Launch", "Robot Launch 100Hz", "Robot Launch 50Hz", "Robot Launch 20Hz"}
+        if item["label"] in rl and run_sourced_probe(SERVICE_CHECKS["Robot Launch"]):
+            self.status_var.set("이미 실행 중: Robot Launch"); return
+        if item["label"] in SERVICE_CHECKS and run_sourced_probe(SERVICE_CHECKS[item["label"]]):
+            self.status_var.set(f"이미 실행 중: {item['label']}"); return
+        if item["label"] not in rl:
+            if not run_sourced_probe(SERVICE_CHECKS["Robot Launch"]) and item["label"] not in {"Logging GUI", "Extruder GUI"}:
+                self.status_var.set("Robot Launch를 먼저 실행하세요"); return
+        if item["label"] == "Run Stacking":
+            if home_zero_active():
+                self.status_var.set("Home Zero 실행 중 — 완료 후 Run Stacking 가능")
+                messagebox.showwarning("Home Zero 실행 중",
+                                       "Home Zero trajectory가 아직 실행 중입니다.\n완료 후 Run Stacking을 다시 누르세요.")
+                return
+            if not run_sourced_probe(SERVICE_CHECKS["MoveIt Launch"]):
+                self.status_var.set("Stacking 전에 MoveIt Launch를 실행하세요"); return
+        command_str = item["command"]
+        if item["label"] in rl:
+            log_val = "true" if self.can_logging_var.get() else "false"
+            command_str = f"{command_str} can_logging_enabled_on_start:={log_val}"
+        cmd = terminal_command(item["title"], command_str)
+        if cmd is None:
+            messagebox.showerror("터미널을 찾을 수 없음",
+                                 "지원되는 터미널 에뮬레이터를 찾을 수 없습니다.\n"
+                                 "gnome-terminal, konsole, xfce4-terminal, xterm 중 하나를 설치하세요.")
+            return
+        try:
+            subprocess.Popen(cmd)
+        except Exception as e:
+            messagebox.showerror("실행 실패", str(e)); return
+        self.status_var.set(f"시작됨: {item['label']}")
+
+
+def print_dry_run():
+    for item in COMMANDS:
+        print(f"## {item['label']}")
+        if item["command"] != "__jog__":
+            print(build_shell_script(item["command"]))
+        else:
+            print("  [Joint Jog GUI 창 열기]")
+        print()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="로봇 오퍼레이터 런처 GUI.")
+    parser.add_argument("--dry-run", action="store_true", help="생성된 터미널 스크립트를 출력하고 종료.")
+    args = parser.parse_args()
+    if args.dry_run:
+        print_dry_run(); return
+    rclpy.init()
+    node = rclpy.create_node("launcher_gui")
+    root = tk.Tk()
+    try:
+        LauncherGui(root, node)
+        root.mainloop()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
